@@ -42,6 +42,7 @@ from storage import (atomic_write_json, exists,
 DATA_DIR = os.environ.get("COORD_DATA", "/data")
 JOB_PATH = os.path.join(DATA_DIR, "job.json")
 STATUS_PATH = os.path.join(DATA_DIR, "status.json")
+RESHARD_PATH = os.path.join(DATA_DIR, "reshard.json")
 WEIGHTS_DIR = os.path.join(DATA_DIR, "weights")
 LATEST_WEIGHTS = os.path.join(WEIGHTS_DIR, "weights_latest.json")
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -95,6 +96,11 @@ def split_indices(n: int) -> Tuple[List[int], List[int]]:
     """Deterministic, mutually-exclusive contiguous shard assignment."""
     cut = (n + 1) // 2  # worker1 gets the extra row when n is odd
     return list(range(0, cut)), list(range(cut, n))
+
+
+def shard_epoch_of(job: Dict[str, Any]) -> int:
+    """Current committed split-point epoch (1 = the upload-time split)."""
+    return int(job.get("shard_epoch", 1))
 
 
 # ============================================================ CSV validation
@@ -224,16 +230,22 @@ async def run_training() -> None:
             save_status(st)
 
             gen = int(st["gen"])
+            want_epoch = shard_epoch_of(job)
             payload = {"task_id": job["task_id"], "gen": gen, "round": rnd}
             g1, g2 = await asyncio.gather(
                 worker_call("worker1", "/gradient", payload),
                 worker_call("worker2", "/gradient", payload),
             )
             # Defensive: both gradients must be computed at the same
-            # confirmed round within the same fenced generation.
+            # confirmed round within the same fenced generation, on the same
+            # committed split-point epoch (never a mix of old/new shards).
             for g in (g1, g2):
                 if g.get("gen") != gen or g.get("from_round") != rnd - 1:
                     raise RuntimeError(f"fence/round mismatch in gradient: {g}")
+                if int(g.get("shard_epoch", -1)) != want_epoch:
+                    raise RuntimeError(
+                        f"shard epoch mismatch in gradient: want "
+                        f"{want_epoch}, got {g.get('shard_epoch')}")
 
             n1, n2 = int(g1["n"]), int(g2["n"])
             if n1 + n2 != len(y):
@@ -306,6 +318,10 @@ class DelayIn(BaseModel):
     seconds: float = Field(..., ge=0, le=120)
 
 
+class ReshardIn(BaseModel):
+    cut: int
+
+
 # ============================================================ application
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -322,6 +338,36 @@ async def lifespan(app: FastAPI):
             "coordinator restarted while a round was in flight; "
             "unconfirmed round will be redone")
         save_status(CTX.status)
+    # Recover an interrupted split-point switch.
+    pending = if_exists_read_json(RESHARD_PATH)
+    if pending is not None and CTX.job is None:
+        try:  # stale intent without a job (e.g. after a reset raced a crash)
+            os.unlink(RESHARD_PATH)
+        except FileNotFoundError:
+            pass
+    elif pending is not None:
+        if int(pending.get("target_epoch", -1)) == shard_epoch_of(CTX.job):
+            # The switch was committed to job.json but the intent cleanup
+            # did not finish before the restart: finish the cleanup.
+            try:
+                os.unlink(RESHARD_PATH)
+            except FileNotFoundError:
+                pass
+            if CTX.status and CTX.status.get("status") == "resharding":
+                CTX.status["status"] = "paused"
+                CTX.status["last_event"] = (
+                    "split switch had committed before the restart; "
+                    "press Resume to continue")
+                save_status(CTX.status)
+        elif CTX.status and CTX.status.get("status") != "resharding":
+            # Intent was durable but the switch never committed: keep the
+            # group paused in 'resharding' until the same cut is retried.
+            CTX.status["status"] = "resharding"
+            CTX.status["running_round"] = None
+            CTX.status["last_event"] = (
+                "coordinator restarted mid-split-switch; retry the same "
+                "cut to finish it before resuming")
+            save_status(CTX.status)
     yield
     if CTX.task:
         CTX.task.cancel()
@@ -344,6 +390,19 @@ async def status() -> JSONResponse:
     out: Dict[str, Any] = {"workers": {h["worker_id"]: h for h in health}}
     if CTX.status:
         out.update(CTX.status)
+    if CTX.job:
+        cut = len(CTX.job["shards"]["worker1"])
+        pending = if_exists_read_json(RESHARD_PATH)
+        out["shard"] = {
+            "n": int(CTX.job["n"]),
+            "cut": cut,
+            "worker1_rows": cut,
+            "worker2_rows": int(CTX.job["n"]) - cut,
+            "shard_epoch": shard_epoch_of(CTX.job),
+            "pending": ({"cut": int(pending["cut"]),
+                         "target_epoch": int(pending["target_epoch"])}
+                        if pending else None),
+        }
     out["worker_live"] = CTX.worker_live
     out["weights_available"] = exists(LATEST_WEIGHTS)
     return JSONResponse(out)
@@ -375,12 +434,17 @@ async def create_job(file: UploadFile = File(...),
         "x": [[float(a), float(b)] for a, b in x],
         "y": [float(v) for v in y],
         "shards": {"worker1": idx1, "worker2": idx2},
+        "shard_epoch": 1,
         "created_at": now_ms(),
         "hyper": {"lr": lrmath.LEARNING_RATE,
                   "momentum": lrmath.MOMENTUM},
     }
     # Durable first, before touching any worker.
     atomic_write_json(JOB_PATH, job)
+    try:  # a fresh task supersedes any interrupted split switch
+        os.unlink(RESHARD_PATH)
+    except FileNotFoundError:
+        pass
     CTX.job = job  # keep in-memory context in sync with the durable file
     zero = lrmath.to_list(lrmath.zero_buffers())
     status_doc = {
@@ -401,6 +465,7 @@ async def create_job(file: UploadFile = File(...),
     results = await asyncio.gather(*(
         worker_call(wid, "/load",
                     {"task_id": task_id, "worker_id": wid,
+                     "shard_epoch": 1,
                      "rows": shards[wid]}, tolerate=True)
         for wid in WORKERS))
     for wid, res in zip(WORKERS, results):
@@ -423,7 +488,8 @@ async def _prepare_workers(gen: int) -> None:
     job, st = require_job()
     payload = {"task_id": job["task_id"], "gen": int(gen),
                "round": int(st["confirmed_round"]),
-               "w": st["w"], "v": st["v"]}
+               "w": st["w"], "v": st["v"],
+               "shard_epoch": shard_epoch_of(job)}
     p1, p2 = await asyncio.gather(
         worker_call("worker1", "/prepare", payload),
         worker_call("worker2", "/prepare", payload),
@@ -446,7 +512,17 @@ async def start() -> JSONResponse:
     st["last_error"] = None
     st["last_event"] = f"opening training generation {new_gen}"
     save_status(st)
-    await _prepare_workers(new_gen)
+    try:
+        await _prepare_workers(new_gen)
+    except Exception as exc:
+        # Never wedge the group in 'preparing': fall back to paused so the
+        # operator can fix the worker side and resume again.
+        st2 = dict(CTX.status)
+        st2["status"] = "paused"
+        st2["last_error"] = f"prepare failed: {exc}"
+        st2["last_event"] = "prepare failed; group stays paused"
+        save_status(st2)
+        raise
     CTX.task = asyncio.create_task(run_training())
     return JSONResponse(save_status({**st, "last_event":
                                      f"generation {new_gen} prepared; running"}))
@@ -475,10 +551,118 @@ async def pause() -> JSONResponse:
     return JSONResponse(st)
 
 
+@app.post("/api/reshard")
+async def reshard(body: ReshardIn) -> JSONResponse:
+    """Move the contiguous split point while the group is paused.
+
+    Protocol (crash-safe, retry-safe, never mixes old/new shards):
+
+    1. Validate and persist a durable *intent* (``reshard.json``) carrying a
+       strictly increasing ``target_epoch`` *before* touching any worker.
+       Retrying the same cut reuses the same epoch, so re-delivery is
+       idempotent on each worker.
+    2. Mark the group ``resharding``: /api/start and /api/resume reject this
+       status, so no round can run or be published before both new shards
+       are durably installed.
+    3. Deliver the new shard to both workers. Each worker installs it
+       atomically, keeps w/v/round untouched, and drops its training
+       generation (fencing off old-split traffic) until re-prepared.
+    4. Only after BOTH sides ack the same epoch: atomically commit the new
+       split into ``job.json`` (the commit point), delete the intent file,
+       and return to ``paused``. Weights/momentum of the confirmed round are
+       carried over unchanged; training resumes only via an explicit Resume.
+    """
+    job, st = require_job()
+    ensure_not_busy()
+    if st["status"] not in ("idle", "paused", "resharding"):
+        raise HTTPException(409, f"cannot switch split from status "
+                                 f"'{st['status']}'; pause training first")
+    n = int(job["n"])
+    cut = int(body.cut)
+    if not (1 <= cut <= n - 1):
+        raise HTTPException(400, f"cut must keep at least 1 row per side: "
+                                 f"1 <= cut <= {n - 1} (n={n})")
+    cur_cut = len(job["shards"]["worker1"])
+    pending = if_exists_read_json(RESHARD_PATH)
+    if pending is not None and pending.get("task_id") != job["task_id"]:
+        pending = None  # stale intent from a previous task; supersede it
+    if pending is not None and int(pending["cut"]) == cut:
+        intent = pending  # retry of the same interrupted switch: same epoch
+    else:
+        if pending is None and cut == cur_cut:
+            raise HTTPException(409, "cut unchanged; nothing to switch")
+        base_epoch = max(shard_epoch_of(job),
+                         int(pending["target_epoch"]) if pending else 0)
+        intent = {
+            "task_id": job["task_id"], "cut": cut,
+            "target_epoch": base_epoch + 1,
+            "idx1": list(range(0, cut)), "idx2": list(range(cut, n)),
+            "started_at": now_ms(),
+        }
+        # Durable intent BEFORE any worker is touched.
+        atomic_write_json(RESHARD_PATH, intent)
+
+    st = dict(st)
+    st["status"] = "resharding"
+    st["running_round"] = None
+    st["last_error"] = None
+    st["last_event"] = (f"switching split to cut={cut} "
+                        f"(worker1 {cut} rows / worker2 {n - cut} rows), "
+                        f"shard epoch -> {intent['target_epoch']}")
+    save_status(st)
+
+    rows_all = [{"x": [float(xa), float(xb)], "y": float(yy)}
+                for (xa, xb), yy in zip(job["x"], job["y"])]
+    plan = (("worker1", "idx1"), ("worker2", "idx2"))
+    results = await asyncio.gather(*(
+        worker_call(wid, "/reshard",
+                    {"task_id": job["task_id"], "worker_id": wid,
+                     "shard_epoch": int(intent["target_epoch"]),
+                     "rows": [rows_all[i] for i in intent[key]]},
+                    tolerate=True)
+        for wid, key in plan))
+    errors: Dict[str, str] = {}
+    for (wid, key), res in zip(plan, results):
+        if "_error" in res:
+            errors[wid] = res["_error"]
+        elif int(res.get("shard_epoch", -1)) != int(intent["target_epoch"]):
+            errors[wid] = f"epoch mismatch in ack: {res.get('shard_epoch')}"
+        elif int(res.get("n", -1)) != len(intent[key]):
+            errors[wid] = f"row count mismatch in ack: {res.get('n')}"
+    if errors:
+        # Stay paused in 'resharding'; the durable intent lets the operator
+        # retry the exact same switch (idempotent on the worker that got it).
+        st = dict(CTX.status)
+        st["last_error"] = "; ".join(f"{k}: {v}" for k, v in errors.items())
+        st["last_event"] = ("split switch incomplete; group stays paused, "
+                            "retry the same cut to finish it")
+        save_status(st)
+        return JSONResponse(st, status_code=202)
+
+    # Commit point: both sides durably hold the same new split.
+    job = dict(job)
+    job["shards"] = {"worker1": intent["idx1"], "worker2": intent["idx2"]}
+    job["shard_epoch"] = int(intent["target_epoch"])
+    atomic_write_json(JOB_PATH, job)
+    CTX.job = job
+    try:
+        os.unlink(RESHARD_PATH)
+    except FileNotFoundError:
+        pass
+    st = dict(CTX.status)
+    st["status"] = "paused"
+    st["last_event"] = (f"split switched: worker1 {cut} rows / worker2 "
+                        f"{n - cut} rows (epoch {job['shard_epoch']}); "
+                        f"weights/momentum of confirmed round "
+                        f"{st['confirmed_round']} kept; press Resume")
+    save_status(st)
+    return JSONResponse(st)
+
+
 @app.post("/api/reset")
 async def reset() -> JSONResponse:
     ensure_not_busy()
-    for p in (JOB_PATH, STATUS_PATH):
+    for p in (JOB_PATH, STATUS_PATH, RESHARD_PATH):
         try:
             os.unlink(p)
         except FileNotFoundError:

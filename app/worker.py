@@ -49,6 +49,8 @@ class WorkerState:
     def __init__(self) -> None:
         self.task_id: Optional[str] = None
         self.gen: Optional[int] = None  # active fencing generation
+        self.shard_epoch: int = 1  # split-point epoch of the held shard
+        self.shard_rows: Optional[list] = None
         self.round: int = 0
         self.w: np.ndarray = lrmath.zero_buffers()
         self.v: np.ndarray = lrmath.zero_buffers()
@@ -63,6 +65,8 @@ class WorkerState:
         shard = if_exists_read_json(SHARD_PATH)
         if shard:
             self.task_id = shard["task_id"]
+            self.shard_epoch = int(shard.get("shard_epoch", 1))
+            self.shard_rows = shard["rows"]
             self._install_shard(shard["rows"])
         state = if_exists_read_json(STATE_PATH)
         if state:
@@ -96,19 +100,23 @@ class WorkerState:
             await asyncio.sleep(self.delay_seconds)
 
     # ------------------------------------------------------------------ actions
-    def load_task(self, task_id: str, worker_id: str, rows: list) -> None:
+    def load_task(self, task_id: str, worker_id: str, rows: list,
+                  shard_epoch: int = 1) -> None:
         if worker_id != WORKER_ID:
             raise HTTPException(status_code=400,
                                 detail=f"this worker is {WORKER_ID}")
         # New task (or re-creation): wipe all previous durable state.
         self.task_id = task_id
         self._install_shard(rows)
+        self.shard_rows = rows
+        self.shard_epoch = int(shard_epoch)
         self.round = 0
         self.w = lrmath.zero_buffers()
         self.v = lrmath.zero_buffers()
         self.gen = None
         atomic_write_json(SHARD_PATH, {
             "task_id": task_id, "worker_id": WORKER_ID,
+            "shard_epoch": self.shard_epoch,
             "rows": rows, "n": len(rows),
         })
         atomic_write_json(STATE_PATH, {
@@ -116,10 +124,66 @@ class WorkerState:
             "w": lrmath.to_list(self.w), "v": lrmath.to_list(self.v),
         })
 
+    def reshard(self, task_id: str, worker_id: str, shard_epoch: int,
+                rows: list) -> Dict[str, Any]:
+        """Swap in a new contiguous shard (split-point move).
+
+        Weights, momentum and round are shard-independent (the coordinator
+        rebuilds the full-data gradient from per-sample residuals in canonical
+        row order), so they are kept exactly as-is; the coordinator's next
+        /prepare re-aligns them to the last confirmed round anyway.
+
+        Idempotent: retrying the same epoch with the same rows is a no-op, so
+        an interrupted switch can be safely retried. A stale (lower) epoch or
+        the same epoch with different rows is rejected, so old and new shards
+        can never be mixed.
+        """
+        if worker_id != WORKER_ID:
+            raise HTTPException(status_code=400,
+                                detail=f"this worker is {WORKER_ID}")
+        if self.task_id is None or task_id != self.task_id:
+            raise HTTPException(status_code=410,
+                                detail="task id mismatch (stale task)")
+        shard_epoch = int(shard_epoch)
+        if shard_epoch < self.shard_epoch:
+            raise HTTPException(
+                status_code=409,
+                detail=f"stale shard epoch: holding {self.shard_epoch}, "
+                       f"got {shard_epoch}")
+        if shard_epoch == self.shard_epoch:
+            if rows != self.shard_rows:
+                raise HTTPException(
+                    status_code=409,
+                    detail="same shard epoch but different rows")
+            return {"worker_id": WORKER_ID, "task_id": task_id,
+                    "shard_epoch": self.shard_epoch,
+                    "n": int(self.x_aug.shape[0]), "dedup": True}
+        self._install_shard(rows)
+        self.shard_rows = rows
+        self.shard_epoch = shard_epoch
+        # Fence off all training traffic until the coordinator installs a
+        # fresh generation via /prepare: no old-split round may be served.
+        self.gen = None
+        atomic_write_json(SHARD_PATH, {
+            "task_id": task_id, "worker_id": WORKER_ID,
+            "shard_epoch": self.shard_epoch,
+            "rows": rows, "n": len(rows),
+        })
+        return {"worker_id": WORKER_ID, "task_id": task_id,
+                "shard_epoch": self.shard_epoch,
+                "n": int(self.x_aug.shape[0]), "dedup": False}
+
     def prepare(self, task_id: str, gen: int, round_: int,
-                w: list, v: list) -> Dict[str, Any]:
+                w: list, v: list, shard_epoch: Optional[int] = None
+                ) -> Dict[str, Any]:
         if self.task_id != task_id:
             raise HTTPException(status_code=410, detail="task id mismatch")
+        if shard_epoch is not None and int(shard_epoch) != self.shard_epoch:
+            raise HTTPException(
+                status_code=409,
+                detail=f"shard epoch mismatch: worker holds "
+                       f"{self.shard_epoch}, coordinator expects "
+                       f"{int(shard_epoch)} (split switch not finished?)")
         w_arr = np.asarray(w, dtype=np.float64)
         v_arr = np.asarray(v, dtype=np.float64)
         # Install the new fencing generation *before* touching state.
@@ -158,6 +222,7 @@ class WorkerState:
         return {
             "worker_id": WORKER_ID, "task_id": task_id, "gen": gen,
             "round": round_, "n": int(self.x_aug.shape[0]),
+            "shard_epoch": self.shard_epoch,
             "residuals": lrmath.to_list(residuals),
             "shard_loss": shard_loss,
             "from_round": self.round,
@@ -201,6 +266,14 @@ class LoadIn(BaseModel):
     task_id: str
     worker_id: str
     rows: list = Field(..., min_length=1)
+    shard_epoch: int = 1
+
+
+class ReshardIn(BaseModel):
+    task_id: str
+    worker_id: str
+    shard_epoch: int
+    rows: list = Field(..., min_length=1)
 
 
 class PrepareIn(BaseModel):
@@ -209,6 +282,7 @@ class PrepareIn(BaseModel):
     round: int
     w: list
     v: list
+    shard_epoch: Optional[int] = None
 
 
 class GradIn(BaseModel):
@@ -235,6 +309,9 @@ async def health() -> Dict[str, Any]:
         "worker_id": WORKER_ID, "alive": True,
         "task_id": STATE.task_id, "gen": STATE.gen,
         "round": STATE.round, "durable_round": STATE.round,
+        "shard_epoch": STATE.shard_epoch,
+        "shard_n": int(STATE.x_aug.shape[0])
+        if STATE.x_aug is not None else 0,
         "delay_seconds": STATE.delay_seconds,
         "uptime": round(time.time() - STATE.started_at, 3),
         "pid": os.getpid(),
@@ -243,15 +320,24 @@ async def health() -> Dict[str, Any]:
 
 @app.post("/load")
 async def load(body: LoadIn) -> Dict[str, Any]:
-    STATE.load_task(body.task_id, body.worker_id, body.rows)
+    STATE.load_task(body.task_id, body.worker_id, body.rows,
+                    body.shard_epoch)
     return {"worker_id": WORKER_ID, "task_id": STATE.task_id,
-            "n": STATE.x_aug.shape[0], "round": STATE.round}
+            "n": STATE.x_aug.shape[0], "round": STATE.round,
+            "shard_epoch": STATE.shard_epoch}
+
+
+@app.post("/reshard")
+async def reshard(body: ReshardIn) -> Dict[str, Any]:
+    return STATE.reshard(body.task_id, body.worker_id, body.shard_epoch,
+                       body.rows)
 
 
 @app.post("/prepare")
 async def prepare(body: PrepareIn) -> Dict[str, Any]:
     await STATE.inject_delay()
-    return STATE.prepare(body.task_id, body.gen, body.round, body.w, body.v)
+    return STATE.prepare(body.task_id, body.gen, body.round, body.w, body.v,
+                         body.shard_epoch)
 
 
 @app.post("/gradient")

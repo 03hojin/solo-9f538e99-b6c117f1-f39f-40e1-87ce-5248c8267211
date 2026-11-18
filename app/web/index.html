@@ -37,7 +37,7 @@
   .pill { display:inline-block; padding:2px 10px; border-radius:999px;
           font-size:12px; font-weight:600; }
   .pill.running { background:#1d3a5f; color:#9cc2ff; }
-  .pill.paused,.pill.preparing { background:#4a3a12; color:var(--warn); }
+  .pill.paused,.pill.preparing,.pill.resharding { background:#4a3a12; color:var(--warn); }
   .pill.completed { background:#13402d; color:var(--ok); }
   .pill.idle { background:#2a3550; color:var(--muted); }
   .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
@@ -99,7 +99,30 @@
     </div>
 
     <div class="card" style="margin-top:18px">
-      <h2>3 · 故障注入</h2>
+      <h2>3 · 样本负载调整（暂停后切换切分点）</h2>
+      <div class="kv">
+        <div class="k">总样本行数</div><div id="shardN">—</div>
+        <div class="k">worker1 行数</div><div id="shardW1">—</div>
+        <div class="k">worker2 行数</div><div id="shardW2">—</div>
+        <div class="k">分片代 epoch</div><div id="shardEpoch">—</div>
+      </div>
+      <label>新切分点 cut：worker1 取前 cut 行，worker2 取其余 n−cut 行（两侧均 ≥1 行）</label>
+      <input type="range" id="cutRange" min="1" max="1" value="1" step="1"
+             style="width:100%">
+      <div class="row">
+        <input type="number" id="cutNum" min="1" value="1" step="1"
+               style="flex:1">
+        <button id="btnReshard">应用新切分点</button>
+      </div>
+      <div class="err" id="reshardErr"></div>
+      <div class="err" id="reshardWarn" style="color:var(--warn)"></div>
+      <div class="hint">仅在暂停（paused）后可切换；沿用当前已确认轮的权重与动量，
+        无须重传 CSV。两侧新分片就绪前训练保持暂停、不公布新轮次；
+        切换中断时重试同一切点即可完成。</div>
+    </div>
+
+    <div class="card" style="margin-top:18px">
+      <h2>4 · 故障注入</h2>
       <label>人工延迟（秒，注入到每个进程的梯度/提交/准备响应）</label>
       <div class="row">
         <input type="number" id="delay" value="0" min="0" max="120" step="0.5"
@@ -201,10 +224,37 @@ function workerBox(slot, h) {
        <div class="k">持有任务</div><div>${(h.task_id||"—").slice(0,8)||"—"}</div>
        <div class="k">当前 generation</div><div>${h.gen??"—"}</div>
        <div class="k">已持久化轮次</div><div>${h.round}</div>
+       <div class="k">分片行数</div><div>${h.shard_n ?? "—"}</div>
+       <div class="k">分片代 epoch</div><div>${h.shard_epoch ?? "—"}</div>
        <div class="k">注入延迟</div><div>${h.delay_seconds}s</div>
        <div class="k">进程存活时长</div><div>${h.uptime}s</div>`
     : `<div class="k">状态</div><div class="err" style="margin:0">${
         (h&&h.error)?h.error.slice(0,80):"进程未响应"}</div>`;
+}
+
+function renderShard(d) {
+  const s = d.shard, has = !!s;
+  $("shardN").textContent  = has ? s.n : "—";
+  $("shardW1").textContent = has ? `${s.worker1_rows} 行（行 0～${s.cut-1}）` : "—";
+  $("shardW2").textContent = has ? `${s.worker2_rows} 行（行 ${s.cut}～${s.n-1}）` : "—";
+  $("shardEpoch").textContent = has
+    ? (s.pending ? `${s.shard_epoch} → ${s.pending.target_epoch}（切换中）`
+                 : String(s.shard_epoch))
+    : "—";
+  const st = d.status || "idle";
+  const canSwitch = has && ["idle","paused","resharding"].includes(st);
+  $("btnReshard").disabled = !canSwitch;
+  $("cutNum").disabled = $("cutRange").disabled = !has;
+  if (has) {
+    $("cutNum").max = s.n - 1; $("cutRange").max = s.n - 1;
+    const target = s.pending ? s.pending.cut : s.cut;
+    if (![ $("cutNum"), $("cutRange") ].includes(document.activeElement)) {
+      $("cutNum").value = target; $("cutRange").value = target;
+    }
+  }
+  $("reshardWarn").textContent = (st === "resharding")
+    ? "上一次切换未完成：训练保持暂停、不公布新轮次。请重试同一切点（或另选切点）完成切换后再恢复。"
+    : "";
 }
 
 function drawChart(history) {
@@ -249,6 +299,7 @@ function render(d) {
   $("err").textContent = d.last_error ?? "";
   workerBox("w1", d.workers && d.workers.worker1);
   workerBox("w2", d.workers && d.workers.worker2);
+  renderShard(d);
   drawChart(d.loss_history);
   const tb = $("lossTable").querySelector("tbody");
   tb.innerHTML = (d.loss_history||[]).map(h =>
@@ -259,7 +310,7 @@ function render(d) {
     if (d.last_error) pushLog("ERROR: " + d.last_error);
     lastEvent = d.last_event;
   }
-  const busy = st === "running" || st === "preparing";
+  const busy = st === "running" || st === "preparing" || st === "resharding";
   ["btnStart","btnResume"].forEach(b=>$(b).disabled = busy);
 }
 
@@ -292,6 +343,23 @@ $("btnDelay").onclick = async()=>{
   try{ await post("/api/workers/delay", {seconds:s});
        pushLog(`两进程延迟已设为 ${s}s`); }
   catch(e){ pushLog("延迟设置失败: "+e.message); } };
+$("cutRange").oninput = ()=>{ $("cutNum").value = $("cutRange").value; };
+$("cutNum").oninput  = ()=>{ $("cutRange").value = $("cutNum").value; };
+$("btnReshard").onclick = async()=>{
+  const cut = parseInt($("cutNum").value, 10);
+  $("reshardErr").textContent = "";
+  if (!Number.isInteger(cut)) { $("reshardErr").textContent = "请输入整数切点"; return; }
+  try {
+    const d = await post("/api/reshard", {cut});
+    if (d.status === "resharding") {
+      pushLog(`切换未完成（cut=${cut}）：${d.last_error || "一侧不可达"}，保持暂停`);
+      $("reshardErr").textContent = "切换未完成：" + (d.last_error || "");
+    } else {
+      pushLog(`分片已切换：cut=${cut}，沿用已确认轮 ${d.confirmed_round} 的权重/动量，按 Resume 继续`);
+    }
+  } catch(e) { $("reshardErr").textContent = e.message; }
+  poll();
+};
 $("btnKill1").onclick = async()=>{ await post("/api/workers/worker1/kill");
   pushLog("已强杀 worker1（SIGKILL）"); poll(); };
 $("btnKill2").onclick = async()=>{ await post("/api/workers/worker2/kill");
